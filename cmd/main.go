@@ -41,6 +41,8 @@ var (
 	sveltosClusterName      string
 	serviceAccountToken     bool
 	skipRegister            bool
+	cleanup                 bool
+	cleanupTimeout          time.Duration
 )
 
 var (
@@ -125,12 +127,20 @@ func main() {
 		log.Fatal(werr)
 	}
 
+	ctx := ctrl.SetupSignalHandler()
+
+	if cleanup {
+		if err := removeDefaultClassifier(ctx, c, cleanupTimeout, setupLog); err != nil {
+			setupLog.V(logs.LogInfo).Error(err, "failed to remove default Classifier")
+			os.Exit(1)
+		}
+		return
+	}
+
 	caData, err := getCaData(setupLog)
 	if err != nil {
 		os.Exit(1)
 	}
-
-	ctx := ctrl.SetupSignalHandler()
 
 	if !skipRegister {
 		err = registerManagementCluster(ctx, restConfig, c, caData, sveltosNamespace, setupLog)
@@ -185,6 +195,15 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&skipRegister, "skip-self-registration", false,
 		"When set to true, Sveltos will not automatically create a SveltosCluster resource "+
 			"representing the local management cluster.")
+
+	const defaultCleanupTimeout = 2 * time.Minute
+	fs.BoolVar(&cleanup, "cleanup", false,
+		"When set to true, instead of registering the management cluster, delete the default Classifier "+
+			"and wait for classifier-manager to release it. Meant to run before Sveltos is uninstalled.")
+
+	fs.DurationVar(&cleanupTimeout, "cleanup-timeout", defaultCleanupTimeout,
+		"With --cleanup, how long to wait for classifier-manager to release the default Classifier before "+
+			"removing its finalizer.")
 }
 
 func registerManagementCluster(ctx context.Context, restConfig *rest.Config, c client.Client,
