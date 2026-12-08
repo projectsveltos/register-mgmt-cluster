@@ -137,7 +137,7 @@ set-manifest-image:
 
 .PHONY: build
 build: fmt vet ## Build manager binary.
-	go build -o bin/manager cmd/main.go
+	go build -o bin/manager ./cmd
 
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
