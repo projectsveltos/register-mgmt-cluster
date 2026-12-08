@@ -2,10 +2,11 @@ package main
 
 import (
 	"context"
-	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -22,170 +23,140 @@ const (
 	otherFinalizer        = "example.com/other"
 )
 
-func newDefaultClassifier(finalizers ...string) *libsveltosv1beta1.Classifier {
-	classifier := &libsveltosv1beta1.Classifier{}
-	classifier.Name = defaultClassifierName
-	classifier.Finalizers = finalizers
-	return classifier
-}
+var _ = Describe("removeDefaultClassifier", func() {
+	var (
+		ctx    context.Context
+		logger logr.Logger
+	)
 
-func newFakeClient(t *testing.T, funcs *interceptor.Funcs, objects ...client.Object) client.Client {
-	t.Helper()
-	scheme, err := initScheme()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithInterceptorFuncs(*funcs).Build()
-}
-
-func defaultClassifierGone(t *testing.T, c client.Client) bool {
-	t.Helper()
-	err := c.Get(context.TODO(), client.ObjectKey{Name: defaultClassifierName}, &libsveltosv1beta1.Classifier{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		t.Fatal(err)
-	}
-	return apierrors.IsNotFound(err)
-}
-
-func shortenPollingInterval(t *testing.T) {
-	t.Helper()
-	previous := cleanupPollingInterval
-	cleanupPollingInterval = 10 * time.Millisecond
-	t.Cleanup(func() { cleanupPollingInterval = previous })
-}
-
-func TestRemoveDefaultClassifierMissing(t *testing.T) {
-	c := newFakeClient(t, &interceptor.Funcs{})
-	if err := removeDefaultClassifier(context.TODO(), c, time.Second, logr.Discard()); err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-}
-
-func TestRemoveDefaultClassifierCRDMissing(t *testing.T) {
-	c := newFakeClient(t, &interceptor.Funcs{
-		Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
-			return &meta.NoKindMatchError{GroupKind: schema.GroupKind{
-				Group: libsveltosv1beta1.GroupVersion.Group, Kind: libsveltosv1beta1.ClassifierKind,
-			}}
-		},
-	})
-	if err := removeDefaultClassifier(context.TODO(), c, time.Second, logr.Discard()); err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-}
-
-func TestRemoveDefaultClassifierWithoutFinalizer(t *testing.T) {
-	c := newFakeClient(t, &interceptor.Funcs{}, newDefaultClassifier())
-	if err := removeDefaultClassifier(context.TODO(), c, time.Second, logr.Discard()); err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-	if !defaultClassifierGone(t, c) {
-		t.Fatal("expected the default Classifier to be deleted")
-	}
-}
-
-// classifier-manager releases the Classifier: the finalizer is not forcibly removed.
-func TestRemoveDefaultClassifierReleasedByController(t *testing.T) {
-	shortenPollingInterval(t)
-
-	forced := false
-	c := newFakeClient(t, &interceptor.Funcs{
-		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-			forced = true
-			return c.Patch(ctx, obj, patch, opts...)
-		},
-	}, newDefaultClassifier(libsveltosv1beta1.ClassifierFinalizer))
-
-	done := make(chan error)
-	go func() { done <- removeDefaultClassifier(context.TODO(), c, time.Minute, logr.Discard()) }()
-
-	// Act as classifier-manager once the Classifier is being deleted.
-	for {
+	newDefaultClassifier := func(finalizers ...string) *libsveltosv1beta1.Classifier {
 		classifier := &libsveltosv1beta1.Classifier{}
-		if err := c.Get(context.TODO(), client.ObjectKey{Name: defaultClassifierName}, classifier); err != nil {
-			t.Fatal(err)
-		}
-		if !classifier.DeletionTimestamp.IsZero() {
-			controllerutil.RemoveFinalizer(classifier, libsveltosv1beta1.ClassifierFinalizer)
-			if err := c.Update(context.TODO(), classifier); err != nil {
-				t.Fatal(err)
-			}
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+		classifier.Name = defaultClassifierName
+		classifier.Finalizers = finalizers
+		return classifier
 	}
 
-	if err := <-done; err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-	if forced {
-		t.Fatal("expected the finalizer to be left to classifier-manager")
-	}
-	if !defaultClassifierGone(t, c) {
-		t.Fatal("expected the default Classifier to be deleted")
-	}
-}
-
-// classifier-manager does not release the Classifier in time: the Sveltos finalizers are removed, others are kept.
-func TestRemoveDefaultClassifierTimeout(t *testing.T) {
-	shortenPollingInterval(t)
-
-	c := newFakeClient(t, &interceptor.Funcs{},
-		newDefaultClassifier(libsveltosv1beta1.ClassifierFinalizer, sveltosAgentFinalizer, otherFinalizer))
-
-	if err := removeDefaultClassifier(context.TODO(), c, 50*time.Millisecond, logr.Discard()); err != nil {
-		t.Fatalf("expected no error, got %v", err)
+	newFakeClient := func(funcs *interceptor.Funcs, objects ...client.Object) client.Client {
+		scheme, err := initScheme()
+		Expect(err).ToNot(HaveOccurred())
+		return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithInterceptorFuncs(*funcs).Build()
 	}
 
-	classifier := &libsveltosv1beta1.Classifier{}
-	if err := c.Get(context.TODO(), client.ObjectKey{Name: defaultClassifierName}, classifier); err != nil {
-		t.Fatal(err)
+	getDefaultClassifier := func(c client.Client) (*libsveltosv1beta1.Classifier, error) {
+		classifier := &libsveltosv1beta1.Classifier{}
+		err := c.Get(ctx, client.ObjectKey{Name: defaultClassifierName}, classifier)
+		return classifier, err
 	}
-	if len(classifier.Finalizers) != 1 || classifier.Finalizers[0] != otherFinalizer {
-		t.Fatalf("expected only %q to be left, got %v", otherFinalizer, classifier.Finalizers)
+
+	expectDefaultClassifierGone := func(c client.Client) {
+		_, err := getDefaultClassifier(c)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected the default Classifier to be deleted, got %v", err)
 	}
-}
 
-func TestRemoveDefaultClassifierTimeoutReleases(t *testing.T) {
-	shortenPollingInterval(t)
+	BeforeEach(func() {
+		ctx = context.TODO()
+		logger = logr.Discard()
 
-	c := newFakeClient(t, &interceptor.Funcs{}, newDefaultClassifier(libsveltosv1beta1.ClassifierFinalizer))
+		previous := cleanupPollingInterval
+		cleanupPollingInterval = 10 * time.Millisecond
+		DeferCleanup(func() { cleanupPollingInterval = previous })
+	})
 
-	if err := removeDefaultClassifier(context.TODO(), c, 50*time.Millisecond, logr.Discard()); err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-	if !defaultClassifierGone(t, c) {
-		t.Fatal("expected the default Classifier to be deleted")
-	}
-}
+	It("succeeds when the default Classifier does not exist", func() {
+		c := newFakeClient(&interceptor.Funcs{})
+		Expect(removeDefaultClassifier(ctx, c, time.Second, logger)).To(Succeed())
+	})
 
-func TestRemoveDefaultClassifierCanceled(t *testing.T) {
-	shortenPollingInterval(t)
+	It("succeeds when the Classifier CRD does not exist", func() {
+		c := newFakeClient(&interceptor.Funcs{
+			Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+				return &meta.NoKindMatchError{GroupKind: schema.GroupKind{
+					Group: libsveltosv1beta1.GroupVersion.Group, Kind: libsveltosv1beta1.ClassifierKind,
+				}}
+			},
+		})
+		Expect(removeDefaultClassifier(ctx, c, time.Second, logger)).To(Succeed())
+	})
 
-	c := newFakeClient(t, &interceptor.Funcs{}, newDefaultClassifier(libsveltosv1beta1.ClassifierFinalizer))
+	It("deletes a default Classifier without finalizers", func() {
+		c := newFakeClient(&interceptor.Funcs{}, newDefaultClassifier())
+		Expect(removeDefaultClassifier(ctx, c, time.Second, logger)).To(Succeed())
+		expectDefaultClassifierGone(c)
+	})
 
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Millisecond)
-	defer cancel()
-	if err := removeDefaultClassifier(ctx, c, time.Minute, logr.Discard()); err == nil {
-		t.Fatal("expected an error when the context is canceled")
-	}
-	if defaultClassifierGone(t, c) {
-		t.Fatal("expected the finalizer to be kept when the context is canceled")
-	}
-}
+	It("leaves the finalizer to classifier-manager when it releases the Classifier in time", func() {
+		forced := false
+		c := newFakeClient(&interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
+				opts ...client.PatchOption) error {
 
-func TestIsSveltosFinalizer(t *testing.T) {
-	for finalizer, expected := range map[string]bool{
-		libsveltosv1beta1.ClassifierFinalizer: true,
-		sveltosAgentFinalizer:                 true,
-		"projectsveltos.io/owner":             true,
-		otherFinalizer:                        false,
-		"notprojectsveltos.io":                false,
-		"projectsveltos.io.example.com/x":     false,
-		"":                                    false,
-	} {
-		if got := isSveltosFinalizer(finalizer); got != expected {
-			t.Errorf("isSveltosFinalizer(%q) = %v, expected %v", finalizer, got, expected)
-		}
-	}
-}
+				forced = true
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}, newDefaultClassifier(libsveltosv1beta1.ClassifierFinalizer))
+
+		done := make(chan error)
+		go func() {
+			defer GinkgoRecover()
+			done <- removeDefaultClassifier(ctx, c, time.Minute, logger)
+		}()
+
+		By("acting as classifier-manager once the Classifier is being deleted")
+		Eventually(func() bool {
+			classifier, err := getDefaultClassifier(c)
+			return err == nil && !classifier.DeletionTimestamp.IsZero()
+		}, time.Second, 5*time.Millisecond).Should(BeTrue())
+
+		classifier, err := getDefaultClassifier(c)
+		Expect(err).ToNot(HaveOccurred())
+		controllerutil.RemoveFinalizer(classifier, libsveltosv1beta1.ClassifierFinalizer)
+		Expect(c.Update(ctx, classifier)).To(Succeed())
+
+		Eventually(done, time.Second).Should(Receive(BeNil()))
+		Expect(forced).To(BeFalse(), "expected the finalizer to be left to classifier-manager")
+		expectDefaultClassifierGone(c)
+	})
+
+	It("removes the Sveltos finalizers and keeps the others when the Classifier is not released in time", func() {
+		c := newFakeClient(&interceptor.Funcs{},
+			newDefaultClassifier(libsveltosv1beta1.ClassifierFinalizer, sveltosAgentFinalizer, otherFinalizer))
+
+		Expect(removeDefaultClassifier(ctx, c, 50*time.Millisecond, logger)).To(Succeed())
+
+		classifier, err := getDefaultClassifier(c)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(classifier.Finalizers).To(ConsistOf(otherFinalizer))
+	})
+
+	It("lets the Classifier be deleted when only Sveltos finalizers hold it and it is not released in time", func() {
+		c := newFakeClient(&interceptor.Funcs{}, newDefaultClassifier(libsveltosv1beta1.ClassifierFinalizer))
+
+		Expect(removeDefaultClassifier(ctx, c, 50*time.Millisecond, logger)).To(Succeed())
+		expectDefaultClassifierGone(c)
+	})
+
+	It("returns an error and keeps the finalizers when the context is canceled", func() {
+		c := newFakeClient(&interceptor.Funcs{}, newDefaultClassifier(libsveltosv1beta1.ClassifierFinalizer))
+
+		canceledCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer cancel()
+		Expect(removeDefaultClassifier(canceledCtx, c, time.Minute, logger)).ToNot(Succeed())
+
+		classifier, err := getDefaultClassifier(c)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(classifier.Finalizers).To(ConsistOf(libsveltosv1beta1.ClassifierFinalizer))
+	})
+})
+
+var _ = DescribeTable("isSveltosFinalizer",
+	func(finalizer string, expected bool) {
+		Expect(isSveltosFinalizer(finalizer)).To(Equal(expected))
+	},
+	Entry("classifier-manager finalizer", libsveltosv1beta1.ClassifierFinalizer, true),
+	Entry("sveltos-agent finalizer", sveltosAgentFinalizer, true),
+	Entry("bare domain with a path", "projectsveltos.io/owner", true),
+	Entry("finalizer of another domain", otherFinalizer, false),
+	Entry("domain that only ends with projectsveltos.io", "notprojectsveltos.io", false),
+	Entry("domain that only starts with projectsveltos.io", "projectsveltos.io.example.com/x", false),
+	Entry("empty finalizer", "", false),
+)
